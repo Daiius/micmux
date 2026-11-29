@@ -162,7 +162,7 @@ fn default_sink() -> Result<Option<String>, String> {
 
 /// `pactl info` の出力から、音声サーバーが PipeWire (pipewire-pulse) かどうかを見分ける。
 /// pipewire-pulse は `Server Name: PulseAudio (on PipeWire 1.4.2)` のように名乗る。
-fn is_pipewire(info: &str) -> bool {
+pub(crate) fn is_pipewire(info: &str) -> bool {
     info.lines().any(|l| l.starts_with("Server Name:") && l.contains("PipeWire"))
 }
 

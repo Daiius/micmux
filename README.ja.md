@@ -51,19 +51,32 @@ tmux やターミナルエミュレーターには依存しない。
 
 ### 接続先 (Debian)
 
-音声基盤を入れる。変更前に `--check` で現状を見られる。
+micmux は、自分自身のほかには何も入れない。接続先に、次のものがあることを前提にする。どの音声サーバーを
+使うかは、利用者が選ぶ。デスクトップ用途の Linux には、たいてい最初から揃っている。
 
-```sh
-./scripts/setup-debian-server.sh --check
-./scripts/setup-debian-server.sh
-```
+| 必要なもの | Debian でのパッケージ | 用途 |
+|---|---|---|
+| 利用者の権限で動く音声サーバー（PulseAudio か、PipeWire と pipewire-pulse） | `pulseaudio`、または `pipewire` + `pipewire-pulse` + `wireplumber` | 仮想マイクの置き場所 |
+| `pactl` と `pacat` | `pulseaudio-utils` | bridge が、仮想マイクを作り、音を流し込むのに使う |
+| `pw-link`（PipeWire のときだけ） | `pipewire-bin` | PipeWire 1.6 系で `--set-default` を使うのに要る |
+| ALSA から音声サーバーへ繋ぐプラグイン | `libasound2-plugins` または `pipewire-alsa` | ALSA で録音するアプリ（Claude Code など） |
+| サウンドカード、または `arecord` | `alsa-utils`（サウンドカードの無い VM の場合） | Claude Code が録音の方法を選ぶのに要る |
+
+PulseAudio と PipeWire は、遅れ・常駐するプロセス・未修正の脆弱性が違う（既知の制限を参照）。
 
 micmux をビルドして PATH に置く。接続先のビルドに音声関係の開発ヘッダは要らない。
+`micmux doctor` は、上の前提を点検する。何も変更しない。
 
 ```sh
 cargo install --path .
 micmux doctor
 ```
+
+`scripts/` に、Debian 向けの補助のスクリプトが 2 つある。作者の接続先で使ったものである。
+`setup-debian-server.sh` は、音声基盤が何も無い接続先に、PulseAudio と上のパッケージを入れる。
+`switch-debian-server-to-pipewire.sh` は、PulseAudio から PipeWire に切り替える（戻すこともできる）。
+どちらも、確認のうえで `sudo apt-get` を実行する。`--check` を付けると、何も変更せずに、行うことを表示する。
+使わなくてよい。使う場合は、実行する前に中身を読むこと。
 
 ### 接続元 (macOS)
 
@@ -284,9 +297,8 @@ macOS (Apple シリコン、内蔵マイク) から Debian へ、往復 約 10 m
   Linux を接続元にする場合はキーを押してひと呼吸おいてから話す必要がある。
 - **接続先の音声サーバーが PulseAudio のとき、音が 1〜2 秒遅れて届く。** 音は失われないが、話し終えて
   すぐ録音を止めると、末尾が切れる。PulseAudio の仮想デバイスの性質で、micmux を通さなくても起きる
-  （[#15](https://github.com/Daiius/micmux/issues/15)）。PipeWire では約 0.15 秒である。Debian の接続先を
-  PipeWire に替えるには、`scripts/switch-debian-server-to-pipewire.sh` を使う（`--check` で、変更せずに内容を
-  確かめられる。`--rollback` で戻せる）。PipeWire は、常駐するプロセスが 3 つに増える。Debian 13 の安定版には
+  （[#15](https://github.com/Daiius/micmux/issues/15)）。PipeWire では約 0.15 秒である。
+  PipeWire は、常駐するプロセスが 3 つに増える。Debian 13 の安定版には
   未修正の脆弱性もある（[prd/05](./prd/05-security.md) §3.7）。
 - **PipeWire の版によって、動きが違う。** 確かめたのは 1.4.2 と 1.6 系（1.6.2・1.6.9・1.6.11）である。
   1.6 系では、既定の録音デバイスの扱いが 1.4 系と違い、micmux は `--set-default` のときに独立した録音デバイスを

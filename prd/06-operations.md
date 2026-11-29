@@ -12,15 +12,26 @@
 
 ### 1.1 接続先
 
-必要なものは 3 つ。
+**micmux は、自分自身のほかには何も入れない。** 接続先に次のものがあることを前提にし、それを文書に書く。
+どの音声サーバーを使うかは、利用者が選ぶ。不足は `micmux doctor` が知らせる（§5.1）。
 
 | 必要なもの | Debian でのパッケージ | 用途 |
 |---|---|---|
-| ユーザー権限で動く音声サーバー | `pulseaudio` | 仮想マイクの置き場所 |
+| ユーザー権限で動く音声サーバー | `pulseaudio`、または `pipewire` + `pipewire-pulse` + `wireplumber` | 仮想マイクの置き場所 |
 | `pactl` / `pacat` | `pulseaudio-utils` | bridge が使う |
-| ALSA から音声サーバーへ繋ぐプラグイン | `libasound2-plugins` | ALSA で録音するアプリ（Claude Code）に要る |
+| `pw-link`（PipeWire のときだけ） | `pipewire-bin` | PipeWire で `--set-default` を使うときに要る（[04](./04-audio.md) §1.1）。無いと、1.6 系では既定から録れない |
+| ALSA から音声サーバーへ繋ぐプラグイン | `libasound2-plugins` または `pipewire-alsa` | ALSA で録音するアプリ（Claude Code）に要る |
+| サウンドカード、または `arecord` | `alsa-utils` | Claude Code が録音の方法を選ぶのに要る（[04](./04-audio.md)） |
 
-`scripts/setup-debian-server.sh` がこれを入れる。
+**セットアップの手順として、スクリプトの実行を案内しない**（2026-11-29 に決定。[決定ログ](./_grilling/decisions.md)）。
+必要最小限であることを求めて選ばれるツールなので、何を入れるかを利用者が自分で決められるようにする。
+パッケージをまとめて入れるスクリプトを最初に実行させる手順は、警戒される。音声基盤を入れること自体は、
+そのつもりの利用者には難しくない。
+
+`scripts/` のスクリプトは、補助として残す。使わなくてよいものとして案内する。
+
+`scripts/setup-debian-server.sh` は、音声基盤が何も無い Debian の接続先に、PulseAudio と上のパッケージ
+（`pulseaudio`・`pulseaudio-utils`・`libasound2-plugins`）を入れる。
 
 - `--check`: 何も変更せず、現状だけ表示する。
 - 引数なし: 不足しているパッケージを確認のうえ入れ、音声サーバーをソケット起動で有効にする。
@@ -29,8 +40,8 @@
 - `sudo` に渡すのは、スクリプトが持っている固定のパッケージ名だけにする。記録ファイルの内容を
   そのまま引数にしない。
 
-**利用者に実行してもらう手順は、コマンドを並べずにスクリプトにする**（決定）。`sudo` を伴う操作に、
-現状の表示・実行前の確認・冪等性・取り除く手順をまとめて持たせるため。
+補助のスクリプトには、`sudo` を伴う操作について、現状の表示・実行前の確認・冪等性・取り除く手順を
+まとめて持たせる。
 
 **音声サーバーは、PulseAudio と PipeWire のどちらでも動く。** 違いは次のとおり（[04](./04-audio.md) §6.1、
 [05](./05-security.md) §3.7）。
@@ -42,8 +53,8 @@
 | 常駐するプロセスとメモリ | 1 個・約 6 MB | 3 個・約 17〜36 MB |
 | 未修正の脆弱性（Debian 13 の安定版） | なし | 4 件。接続先の使い方によっては問題にならない |
 
-`scripts/setup-debian-server.sh` が入れるのは PulseAudio である。PipeWire に替えるには、
-`scripts/switch-debian-server-to-pipewire.sh` を使う。
+`scripts/switch-debian-server-to-pipewire.sh` は、Debian の接続先を PulseAudio から PipeWire に切り替える。
+これも補助である。
 
 - `--check`: 何も変更せず、現状と、行うことを表示する。
 - 引数なし: `pipewire`・`pipewire-pulse`・`wireplumber` を確認のうえ入れ、PulseAudio のユーザーサービスを止めて
@@ -159,6 +170,7 @@ gap: 録音要求を断ったこと（disarmed）は、裏で動いているあ�
 
 - 音声サーバーに接続できるか（必須）
 - `pacat` があるか（必須）
+- 音声サーバーが PipeWire のとき、`pw-link` があるか（警告）
 - ALSA から音声サーバーへ繋ぐプラグインがあるか（警告）
 - サウンドカードがあるか、または `arecord` があるか（警告）
 
