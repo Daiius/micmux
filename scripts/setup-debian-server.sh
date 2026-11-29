@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # 接続先 (Debian) に、micmux bridge が必要とする音声基盤を入れる。
 #
+# 補助のスクリプトで、micmux のセットアップに必須ではない。micmux が前提にするものは README の Setup に
+# 書いてあり、自分で入れてよい。音声基盤が何も無い接続先を、PulseAudio で手早く用意したいときに使う。
+#
 #   ./scripts/setup-debian-server.sh --check    何も変更せず、現状だけ表示する
 #   ./scripts/setup-debian-server.sh            不足しているパッケージを入れ、ユーザーサービスを起動する
 #   ./scripts/setup-debian-server.sh --remove   このスクリプトが入れたパッケージを取り除く

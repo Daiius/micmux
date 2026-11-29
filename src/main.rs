@@ -237,6 +237,15 @@ fn doctor() -> Result<(), String> {
         "pacat is installed (used to feed the virtual mic)",
         "install pulseaudio-utils",
     );
+    // PipeWire では、--set-default のときに pw-link を使う。無くても動くが、1.6 系では既定から録れなくなる
+    if info.as_deref().is_some_and(bridge::is_pipewire) {
+        report(
+            run("pw-link", &["--version"]).is_some(),
+            false,
+            "pw-link is installed (on PipeWire, --set-default uses it to feed the default recording device)",
+            "install the package that provides pw-link (pipewire-bin on Debian); without it, --set-default does not work on PipeWire 1.6.x",
+        );
+    }
     let plugin = ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib"]
         .iter()
         .any(|d| {

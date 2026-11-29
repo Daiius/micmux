@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 接続先 (Debian) の音声サーバーを、PulseAudio から PipeWire (pipewire-pulse) に切り替える。
+# 補助のスクリプトで、micmux のセットアップに必須ではない。
 #
 #   ./scripts/switch-debian-server-to-pipewire.sh --check      何も変更せず、現状と、行うことを表示する
 #   ./scripts/switch-debian-server-to-pipewire.sh              切り替える

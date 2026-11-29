@@ -53,19 +53,48 @@ As of 2026-11-27. Voice input into Claude Code from macOS to Debian over a real 
 
 ### Remote host (Debian)
 
-Install the audio stack. You can review the current state with `--check` before changing anything.
+micmux does not install anything besides itself. It expects the following to be present on the remote host. Which
+sound server to run is your choice; a desktop Linux system usually has all of this already.
+
+| Requirement | Debian packages | Used for |
+|---|---|---|
+| A sound server running as your user: PulseAudio, or PipeWire with pipewire-pulse | `pulseaudio`, or `pipewire` + `pipewire-pulse` + `wireplumber` | Hosts the virtual mic |
+| `pactl` and `pacat` | `pulseaudio-utils` | The bridge creates and feeds the virtual mic with them |
+| `pw-link` (PipeWire only) | `pipewire-bin` | Needed by `--set-default` on PipeWire 1.6.x |
+| The ALSA plugin for the sound server | `libasound2-plugins` or `pipewire-alsa` | Apps that record via ALSA, such as Claude Code |
+| A sound card, or `arecord` | `alsa-utils` (on a VM without a sound card) | Claude Code needs one to choose a recording method |
+
+PulseAudio and PipeWire differ in delay, footprint and open vulnerabilities; see Known limitations.
+
+For example, on a Debian 13 host with no audio stack, either of these installs everything in the table
+except the last row (pick one; `pipewire-alsa` and `pulseaudio` cannot be installed together on Debian). On a VM
+without a sound card, add `alsa-utils` to the line you pick:
 
 ```sh
-./scripts/setup-debian-server.sh --check
-./scripts/setup-debian-server.sh
+# PulseAudio
+sudo apt-get install --no-install-recommends pulseaudio pulseaudio-utils libasound2-plugins
+# PipeWire
+sudo apt-get install --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils pipewire-alsa
 ```
 
+The sound server runs as a systemd user service. Debian's packages enable it, so it starts at your next login;
+other distributions may need `systemctl --user enable --now` on the sound server's units. The PipeWire line above is
+the combination used in CI and in containers. The author's remote host runs PipeWire with `libasound2-plugins`
+instead of `pipewire-alsa`, because it was switched over from PulseAudio.
+
 Build micmux and put it on PATH. Building on the remote host does not need any audio development headers.
+`micmux doctor` checks the requirements above and changes nothing.
 
 ```sh
 cargo install --path .
 micmux doctor
 ```
+
+`scripts/` has two optional helpers for Debian that were used on the author's remote host:
+`setup-debian-server.sh` (installs PulseAudio and the packages above on a host with no audio stack) and
+`switch-debian-server-to-pipewire.sh` (switches from PulseAudio to PipeWire, and back). Both run `sudo apt-get`
+after asking, and `--check` shows what they would do without changing anything. You do not need them; read them
+before running them.
 
 ### Local machine (macOS)
 
@@ -289,8 +318,7 @@ You can check these numbers in the log from a background run and in the `rtt` of
 - **With PulseAudio on the remote host, audio arrives 1–2 seconds late.** Nothing is lost, but if you stop recording
   right after you finish speaking, the end is cut off. This comes from PulseAudio's virtual devices and happens
   without micmux too ([#15](https://github.com/Daiius/micmux/issues/15)). With PipeWire the delay is about
-  0.15 seconds. To switch a Debian remote host to PipeWire, use `scripts/switch-debian-server-to-pipewire.sh`
-  (`--check` shows what would change without changing anything; `--rollback` goes back). PipeWire runs three
+  0.15 seconds. PipeWire runs three
   processes instead of one, and the version in Debian 13 stable has unfixed vulnerabilities
   ([prd/05](./prd/05-security.md) §3.7, in Japanese).
 - **PipeWire behaves differently between versions.** Tested versions are 1.4.2 and 1.6.x (1.6.2, 1.6.9, 1.6.11).
