@@ -11,11 +11,12 @@
 //!
 //! 操作用ソケットと起動の排他は `control`、ssh の組み立ては `ssh` にある。
 
-use crate::capture::{Capture, Source, Writer};
+use crate::capture::{Capture, Outlet, Source};
 use crate::control::{self, Cmd};
-use crate::protocol::{self, end_reason, write_msg, Msg, VERSION};
+use crate::protocol::{self, end_reason, Msg, VERSION};
 use crate::sanitize::{self, RateLimit};
 use crate::ssh;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -215,6 +216,97 @@ impl Drop for Transport {
     }
 }
 
+/// 送信待ちに置ける音声の数の上限。1 つが 20 ms なので、約 1.3 秒ぶん。
+///
+/// 接続先への送信が詰まると、ここに溜まる。溢れたぶんは捨てる。溜めすぎると、詰まりが解けたあとに
+/// 古い音声がまとめて届き、そのぶん遅れる。
+const MAX_QUEUED_AUDIO: usize = 64;
+/// 送信待ちに置けるメッセージの総数の上限。音声のほかは Ping などで、詰まっていても、ゆっくりとしか増えない。
+const MAX_QUEUED: usize = 256;
+
+/// bridge への送信待ちの列。専用のスレッドが、順に書き出す。
+///
+/// 書き込みは、接続先が受信を止めると、いつまでも戻らない。メインループや取得スレッドが直接書くと、
+/// そこで止まり、disarm も終了も効かず、マイクも閉じられなくなる。列に置くだけにすれば、止まるのは
+/// 書き出すスレッドだけで済む。
+#[derive(Default)]
+struct Outbox {
+    state: Mutex<OutboxState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct OutboxState {
+    /// 音声かどうかと、送るバイト列。
+    queue: VecDeque<(bool, Vec<u8>)>,
+    audio: usize,
+    /// 書き出すスレッドが動いている。接続する前と、書き込みに失敗したあとは false で、置かれたものは捨てる。
+    open: bool,
+    /// 列が空になったら、書き出すスレッドを終える（書き込み先を閉じる）。
+    closing: bool,
+}
+
+impl Outbox {
+    /// 書き出すスレッドを起動する。
+    fn attach(self: &Arc<Self>, mut to: impl Write + Send + 'static) {
+        self.state.lock().unwrap().open = true;
+        let outbox = self.clone();
+        thread::spawn(move || loop {
+            let bytes = {
+                let mut s = outbox.state.lock().unwrap();
+                loop {
+                    if let Some((audio, bytes)) = s.queue.pop_front() {
+                        s.audio -= audio as usize;
+                        break bytes;
+                    }
+                    if s.closing {
+                        s.open = false;
+                        return; // ここで `to` が閉じる
+                    }
+                    s = outbox.ready.wait(s).unwrap();
+                }
+            };
+            if to.write_all(&bytes).and_then(|_| to.flush()).is_err() {
+                // 接続が切れた。読み取りの側が気づいて、メインループを終わらせる
+                let mut s = outbox.state.lock().unwrap();
+                s.open = false;
+                s.queue.clear();
+                s.audio = 0;
+                return;
+            }
+        });
+    }
+
+    /// 列に置く。置けなければ（繋がっていない、溢れた）、捨てて false を返す。待たない。
+    fn push(&self, audio: bool, msg: &Msg) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let full = if audio { s.audio >= MAX_QUEUED_AUDIO } else { s.queue.len() >= MAX_QUEUED };
+        if !s.open || s.closing || full {
+            return false;
+        }
+        s.audio += audio as usize;
+        s.queue.push_back((audio, msg.encode()));
+        self.ready.notify_one();
+        true
+    }
+
+    /// 置かれているものを書き出したら、書き込み先を閉じる。
+    fn close(&self) {
+        self.state.lock().unwrap().closing = true;
+        self.ready.notify_one();
+    }
+}
+
+impl Outlet for Outbox {
+    fn control(&self, msg: Msg) {
+        self.push(false, &msg);
+    }
+
+    fn audio(&self, msg: Msg) -> bool {
+        self.push(true, &msg)
+    }
+}
+
 /// bridge から届いて、main がまだ受け取っていないメッセージの数の上限。
 ///
 /// 読み取りスレッドが無制限に溜めると、接続先がメッセージを送り続けるだけで接続元のメモリを
@@ -254,7 +346,7 @@ struct Done;
 
 struct Client {
     opts: Options,
-    writer: Writer,
+    outbox: Arc<Outbox>,
     tx: Sender<Event>,
     /// bridge との HELLO の往復が済んだか。
     connected: bool,
@@ -276,8 +368,9 @@ struct Client {
 }
 
 impl Client {
-    fn send(&self, msg: &Msg) -> io::Result<()> {
-        write_msg(&mut *self.writer.lock().unwrap(), msg)
+    /// 送信待ちの列に置く。待たない。置けなければ false。
+    fn send(&self, msg: &Msg) -> bool {
+        self.outbox.push(false, msg)
     }
 
     fn begin(&mut self, session: u32) {
@@ -288,7 +381,7 @@ impl Client {
         self.generation += 1;
         let generation = self.generation;
         let tx = self.tx.clone();
-        let capture = Capture::start(&self.opts.source, session, self.writer.clone(), move |r| {
+        let capture = Capture::start(&self.opts.source, session, self.outbox.clone(), move |r| {
             let _ = tx.send(Event::CaptureExit(generation, r));
         });
         self.capture = Some((capture, since.unwrap_or_else(Instant::now), generation));
@@ -314,17 +407,14 @@ impl Client {
     fn deny(&mut self, session: u32) {
         let bell = if self.opts.bell { "\x07" } else { "" };
         say(&format!("{bell}denied a recording request (disarmed); press Enter or run `micmux arm` to allow"));
-        let _ = self.send(&Msg::AudioEnd { session, reason: end_reason::DENIED });
+        self.send(&Msg::AudioEnd { session, reason: end_reason::DENIED });
     }
 
     /// 生存確認。bridge は何も届かない時間が続くと、接続元が消えたとみなして終わる。
     ///
-    /// 録音中も送る（音声が止まっていても接続は生きていると伝えるため）。ただし音声の送信が
-    /// 詰まっているときに待たされないよう、書き込み中なら見送る。そのときは音声が流れている。
+    /// 録音中も送る（音声が止まっていても接続は生きていると伝えるため）。
     fn ping(&self, started: Instant) {
-        if let Ok(mut w) = self.writer.try_lock() {
-            let _ = write_msg(&mut *w, &Msg::Ping { nonce: started.elapsed().as_millis() as u64 });
-        }
+        self.send(&Msg::Ping { nonce: started.elapsed().as_millis() as u64 });
     }
 
     fn status(&self, json: bool) -> String {
@@ -488,7 +578,7 @@ impl Client {
                 self.rtt_ms = Some(started.elapsed().as_millis().saturating_sub(nonce as u128));
             }
             Msg::Ping { nonce } => {
-                let _ = self.send(&Msg::Pong { nonce });
+                self.send(&Msg::Pong { nonce });
             }
             Msg::Error { message } => {
                 say(&format!("bridge error: {}", sanitize::line(&message, sanitize::MAX_LINE_CHARS)))
@@ -541,8 +631,8 @@ pub fn run(opts: Options) -> Result<(), String> {
     let watched = opts.watch_pid.into_iter().collect();
     let mut client = Client {
         opts,
-        // 接続するまでは捨てる。接続したら ssh の stdin に差し替える
-        writer: Arc::new(Mutex::new(Box::new(io::sink()))),
+        // 接続するまでは、置かれたものを捨てる。接続したら、ssh の stdin へ書き出すスレッドを付ける
+        outbox: Arc::default(),
         tx,
         connected: false,
         armed,
@@ -576,7 +666,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     let mut child = Transport(
         ssh::spawn_transport(&client.opts).map_err(|e| format!("cannot start the transport command: {e}"))?,
     );
-    *client.writer.lock().unwrap() = Box::new(child.0.stdin.take().expect("piped stdin"));
+    client.outbox.attach(child.0.stdin.take().expect("piped stdin"));
     let mut from_bridge = child.0.stdout.take().expect("piped stdout");
     {
         let tx = client.tx.clone();
@@ -594,7 +684,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
 
     // ここから先で抜けると、child の drop で接続コマンドを止める
-    client.send(&Msg::Hello { version: VERSION }).map_err(|e| format!("cannot send to bridge: {e}"))?;
+    if !client.send(&Msg::Hello { version: VERSION }) {
+        return Err("cannot send to bridge".into());
+    }
     // 応答の無い接続先で待ち続けると、操作用ソケットを握ったまま残り、以後の ssh がすべて
     // ここに相乗りしてしまう。裏で動くときは BatchMode で尋ねられることも無いので短く切る。
     // 端末から動かすときはパスフレーズなどの入力を待つので長めにとる
@@ -693,10 +785,105 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
 
     // stdin を閉じれば bridge は後片付けをして終わる。終わらなければ child の drop で止める
-    *client.writer.lock().unwrap() = Box::new(io::sink());
+    client.outbox.close();
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && matches!(child.0.try_wait(), Ok(None)) {
         thread::sleep(Duration::from_millis(50));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    /// 許しが出るまで書き込みを終えない書き込み先（接続先が受信を止めた状態の代わり）。
+    struct Gated {
+        go: Receiver<()>,
+        got: Sender<Vec<u8>>,
+    }
+
+    impl Write for Gated {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.go.recv();
+            let _ = self.got.send(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn audio(n: u8) -> Msg {
+        Msg::Audio { session: 1, pcm: vec![n; 4] }
+    }
+
+    #[test]
+    fn 繋がる前に置いたものは捨てる() {
+        let outbox = Arc::new(Outbox::default());
+        assert!(!outbox.push(false, &Msg::Ping { nonce: 1 }));
+        assert!(!outbox.audio(audio(1)));
+    }
+
+    #[test]
+    fn 書き込みが止まっていても待たず_溢れた音声は捨てる() {
+        let (go, gate) = channel();
+        let (got, written) = channel();
+        let outbox = Arc::new(Outbox::default());
+        outbox.attach(Gated { go: gate, got });
+
+        // 1 つ目は、書き出すスレッドが取り出して、書き込みで止まる
+        assert!(outbox.audio(audio(0)));
+        let t = Instant::now();
+        while outbox.state.lock().unwrap().audio > 0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "書き出すスレッドが取り出さない");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // 上限までは置ける。それを超えたぶんは、待たずに捨てる
+        let t = Instant::now();
+        let accepted = (0..MAX_QUEUED_AUDIO + 10).filter(|&i| outbox.audio(audio(i as u8))).count();
+        assert_eq!(accepted, MAX_QUEUED_AUDIO);
+        // 音声で埋まっていても、通知は置ける
+        assert!(outbox.push(false, &Msg::AudioEnd { session: 1, reason: end_reason::STOPPED }));
+        assert!(t.elapsed() < Duration::from_secs(1), "置くのに {:?} かかった", t.elapsed());
+
+        // 止まりが解けたら、置いた順に書き出して、閉じる
+        outbox.close();
+        assert!(!outbox.audio(audio(99)), "閉じ始めたあとは置けない");
+        for _ in 0..MAX_QUEUED_AUDIO + 2 {
+            go.send(()).unwrap();
+        }
+        let all: Vec<Vec<u8>> = (0..MAX_QUEUED_AUDIO + 2)
+            .map(|_| written.recv_timeout(Duration::from_secs(5)).expect("書き出されない"))
+            .collect();
+        assert_eq!(all[0], audio(0).encode());
+        assert_eq!(all[1], audio(0).encode());
+        assert_eq!(all[MAX_QUEUED_AUDIO], audio(MAX_QUEUED_AUDIO as u8 - 1).encode());
+        assert_eq!(all[MAX_QUEUED_AUDIO + 1], Msg::AudioEnd { session: 1, reason: end_reason::STOPPED }.encode());
+        // 書き込み先が閉じる（スレッドが終わる）
+        assert!(written.recv_timeout(Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn 書き込みに失敗したら_以後は捨てる() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let outbox = Arc::new(Outbox::default());
+        outbox.attach(Broken);
+        assert!(outbox.push(false, &Msg::Ping { nonce: 1 }));
+        let t = Instant::now();
+        while outbox.state.lock().unwrap().open {
+            assert!(t.elapsed() < Duration::from_secs(5), "失敗に気づかない");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!outbox.push(false, &Msg::Ping { nonce: 2 }));
+    }
 }

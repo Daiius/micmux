@@ -7,8 +7,8 @@
 //! - native: cpal で既定の入力デバイスを開く（macOS では Core Audio）
 //! - command: 任意のコマンドの stdout を s16le モノラルとして読む（`rec`, `ffmpeg` など）
 
-use crate::protocol::{end_reason, write_msg, Msg};
-use std::io::{self, Read, Write};
+use crate::protocol::{end_reason, Msg};
+use std::io::{self, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,18 @@ use std::time::{Duration, Instant};
 /// 1 フレームの長さ。短いほど遅延は減るが SSH のパケット数が増える。
 const FRAME_MS: u32 = 20;
 
-pub type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+/// 取得した音声と、その前後の通知の送り先。
+///
+/// どちらの呼び出しも、待たせないこと。取得スレッドがここで止まると、止める指示に応えられず、
+/// デバイスを閉じられなくなる（接続先が受信を止めたときに、マイクが開いたままになる）。
+pub trait Outlet: Send + Sync {
+    /// 音声の開始・終了の通知。
+    fn control(&self, msg: Msg);
+    /// 音声。送り先が詰まっていて捨てたら、false を返す。
+    fn audio(&self, msg: Msg) -> bool;
+}
+
+pub type Writer = Arc<dyn Outlet>;
 
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -30,7 +41,7 @@ pub enum Source {
 #[derive(Default)]
 pub struct Stats {
     pub bytes_sent: AtomicU64,
-    /// 送信が追いつかず捨てたサンプル数（native のみ）。
+    /// 送信が追いつかず捨てたサンプル数。
     pub dropped_samples: AtomicU64,
     /// 取得開始の指示から最初の PCM を送るまで (ms)。
     pub first_audio_ms: AtomicU64,
@@ -48,19 +59,25 @@ pub fn describe_peak(peak: u64) -> String {
 
 /// マイクを `duration` だけ開いて、取れた音の概要を返す。通信はしない。
 pub fn mic_test(source: &Source, duration: std::time::Duration) -> Result<String, String> {
-    struct Shared(Arc<Mutex<Vec<u8>>>);
-    impl Write for Shared {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+    /// 取れた音声の、サンプルレートとサンプル数だけを覚える。
+    #[derive(Default)]
+    struct Tally(Mutex<(u32, u64)>);
+    impl Outlet for Tally {
+        fn control(&self, msg: Msg) {
+            if let Msg::AudioBegin { rate, .. } = msg {
+                self.0.lock().unwrap().0 = rate;
+            }
         }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+        fn audio(&self, msg: Msg) -> bool {
+            if let Msg::Audio { pcm, .. } = msg {
+                self.0.lock().unwrap().1 += pcm.len() as u64 / 2;
+            }
+            true
         }
     }
-    let buf = Arc::new(Mutex::new(Vec::new()));
+    let tally = Arc::new(Tally::default());
     let failure = Arc::new(Mutex::new(None));
-    let writer: Writer = Arc::new(Mutex::new(Box::new(Shared(buf.clone()))));
+    let writer: Writer = tally.clone();
     let capture = {
         let failure = failure.clone();
         Capture::start(source, 1, writer, move |r| *failure.lock().unwrap() = r.err())
@@ -70,16 +87,7 @@ pub fn mic_test(source: &Source, duration: std::time::Duration) -> Result<String
     if let Some(e) = failure.lock().unwrap().take() {
         return Err(e);
     }
-    let bytes = buf.lock().unwrap().clone();
-    let (mut rate, mut samples) = (0u32, 0u64);
-    let mut reader = &bytes[..];
-    while let Ok(Some(msg)) = crate::protocol::read_msg(&mut reader) {
-        match msg {
-            Msg::AudioBegin { rate: r, .. } => rate = r,
-            Msg::Audio { pcm, .. } => samples += pcm.len() as u64 / 2,
-            _ => {}
-        }
-    }
+    let (rate, samples) = *tally.0.lock().unwrap();
     if rate == 0 || samples == 0 {
         return Err("no audio samples captured".into());
     }
@@ -129,7 +137,7 @@ impl Capture {
                 (_, true) | (Ok(()), _) => end_reason::STOPPED,
                 (Err(_), false) => end_reason::CAPTURE_ERROR,
             };
-            let _ = ctx.send(&Msg::AudioEnd { session: ctx.session, reason });
+            ctx.writer.control(Msg::AudioEnd { session: ctx.session, reason });
             if !stopped {
                 on_exit(result);
             }
@@ -171,11 +179,7 @@ impl Ctx {
         self.stop.load(Ordering::SeqCst)
     }
 
-    fn send(&self, msg: &Msg) -> io::Result<()> {
-        write_msg(&mut *self.writer.lock().unwrap(), msg)
-    }
-
-    fn send_pcm(&self, samples: &[i16]) -> Result<(), String> {
+    fn send_pcm(&self, samples: &[i16]) {
         let mut pcm = Vec::with_capacity(samples.len() * 2);
         for s in samples {
             pcm.extend_from_slice(&s.to_le_bytes());
@@ -183,13 +187,14 @@ impl Ctx {
         self.send_bytes(pcm)
     }
 
-    fn send_bytes(&self, pcm: Vec<u8>) -> Result<(), String> {
+    /// 送り先が詰まっていたら、捨てて数える。待たない。
+    fn send_bytes(&self, pcm: Vec<u8>) {
         if self.stats.bytes_sent.load(Ordering::Relaxed) == 0 {
             self.stats
                 .first_audio_ms
                 .store(self.began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
-        self.stats.bytes_sent.fetch_add(pcm.len() as u64, Ordering::Relaxed);
+        let len = pcm.len() as u64;
         let peak = pcm
             .as_chunks::<2>()
             .0
@@ -198,7 +203,11 @@ impl Ctx {
             .max()
             .unwrap_or(0);
         self.stats.peak.fetch_max(peak, Ordering::Relaxed);
-        self.send(&Msg::Audio { session: self.session, pcm }).map_err(|e| format!("send failed: {e}"))
+        if self.writer.audio(Msg::Audio { session: self.session, pcm }) {
+            self.stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
+        } else {
+            self.stats.dropped_samples.fetch_add(len / 2, Ordering::Relaxed);
+        }
     }
 }
 
@@ -218,8 +227,7 @@ fn run_command(ctx: &Ctx, cmd: &str, rate: u32) -> Result<(), String> {
         return Ok(());
     }
 
-    ctx.send(&Msg::AudioBegin { session: ctx.session, rate, channels: 1 })
-        .map_err(|e| format!("send failed: {e}"))?;
+    ctx.writer.control(Msg::AudioBegin { session: ctx.session, rate, channels: 1 });
     let frame_bytes = (rate * FRAME_MS / 1000) as usize * 2;
     let mut buf = vec![0u8; frame_bytes];
     let mut filled = 0;
@@ -231,7 +239,7 @@ fn run_command(ctx: &Ctx, cmd: &str, rate: u32) -> Result<(), String> {
             Err(e) => return Err(format!("cannot read the capture command output: {e}")),
         }
         if filled == frame_bytes {
-            ctx.send_bytes(buf.clone())?;
+            ctx.send_bytes(buf.clone());
             filled = 0;
         }
     }
@@ -339,8 +347,7 @@ fn run_native(ctx: &Ctx) -> Result<(), String> {
 
     let mut decimator = Decimator::for_rate(in_rate);
     let out_rate = decimator.out_rate(in_rate);
-    ctx.send(&Msg::AudioBegin { session: ctx.session, rate: out_rate, channels: 1 })
-        .map_err(|e| format!("send failed: {e}"))?;
+    ctx.writer.control(Msg::AudioBegin { session: ctx.session, rate: out_rate, channels: 1 });
 
     let frame = (out_rate * FRAME_MS / 1000) as usize;
     let mut pending: Vec<i16> = Vec::with_capacity(frame * 4);
@@ -349,7 +356,7 @@ fn run_native(ctx: &Ctx) -> Result<(), String> {
             Ok(chunk) => {
                 decimator.process(&chunk, &mut pending);
                 while pending.len() >= frame {
-                    ctx.send_pcm(&pending[..frame])?;
+                    ctx.send_pcm(&pending[..frame]);
                     pending.drain(..frame);
                 }
             }
@@ -367,8 +374,38 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    /// 何でも受け取って捨てる送り先。
+    struct Null;
+    impl Outlet for Null {
+        fn control(&self, _: Msg) {}
+        fn audio(&self, _: Msg) -> bool {
+            true
+        }
+    }
+
     fn sink() -> Writer {
-        Arc::new(Mutex::new(Box::new(io::sink())))
+        Arc::new(Null)
+    }
+
+    /// 音声を受け取らない送り先（接続先が受信を止めた状態の代わり）。
+    struct Stuck;
+    impl Outlet for Stuck {
+        fn control(&self, _: Msg) {}
+        fn audio(&self, _: Msg) -> bool {
+            false
+        }
+    }
+
+    /// 送り先が詰まっていても、取得は止められる。送れなかったぶんは数える。
+    #[test]
+    fn stop_returns_while_the_outlet_is_stuck() {
+        let capture = Capture::start(&command("exec cat /dev/zero"), 1, Arc::new(Stuck), |_| {});
+        thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        let stats = capture.stop();
+        assert!(t.elapsed() < Duration::from_secs(2), "stop took {:?}", t.elapsed());
+        assert_eq!(stats.bytes_sent.load(Ordering::Relaxed), 0);
+        assert!(stats.dropped_samples.load(Ordering::Relaxed) > 0);
     }
 
     fn command(cmd: &str) -> Source {

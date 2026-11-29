@@ -61,6 +61,7 @@ cleanup() {
     echo "---- client5.log"; cat "$W/client5.log" 2>/dev/null || true
     echo "---- client6.log"; cat "$W/client6.log" 2>/dev/null || true
     echo "---- client7.log"; cat "$W/client7.log" 2>/dev/null || true
+    echo "---- client8.log"; cat "$W/client8.log" 2>/dev/null || true
     echo "---- pulse.log";  tail -n 20 "$W/pulse.log" 2>/dev/null || true
     echo "---- pipewire.log"; tail -n 20 "$W/pipewire.log" "$W/wireplumber.log" 2>/dev/null || true
   fi
@@ -466,6 +467,51 @@ wait "$CLIENT7" 2>/dev/null || true
 gone7() { ! sink_exists e2e7; }
 wait_for 5 gone7 || fail "seventh virtual mic was left behind"
 ok "end of recording with audio arriving too fast"
+echo "== disarm works while the remote side is not reading"
+# 接続先が受信を止めた状態の代わりに、通信路の途中に置いた中継を止める。送信が詰まっても、
+# disarm が効き、取得が止まること (#1)
+cat >"$W/relay.py" <<'RELAY'
+import os, subprocess, sys, threading
+open(sys.argv[1], "w").write(str(os.getpid()))
+child = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def pump(src, dst):
+    while True:
+        data = os.read(src, 65536)
+        if not data:
+            break
+        os.write(dst, data)
+    os.close(dst)
+threading.Thread(target=pump, args=(child.stdout.fileno(), 1), daemon=True).start()
+pump(0, child.stdin.fileno())
+child.wait()
+RELAY
+MICMUX_SOCKET="$W/eighth.sock" "$BIN" connect --armed \
+  --transport "python3 $W/relay.py $W/relay.pid $BIN bridge --sink-name e2e8" \
+  --capture-cmd "python3 $W/tonegen.py" </dev/null >"$W/client8.log" 2>&1 &
+CLIENT8=$!
+PIDS+=("$CLIENT8")
+wait_for 15 grep -q 'connected to' "$W/client8.log" || fail "eighth client did not connect"
+parec --device="$(vmic_of "$W/client8.log")" --raw --rate=16000 --channels=1 --format=s16le >/dev/null &
+REC8=$!
+PIDS+=("$REC8")
+status8() { MICMUX_SOCKET="$W/eighth.sock" "$BIN" status | grep -q "$1"; }
+wait_for 5 status8 'recording=true' || fail "eighth client did not start recording"
+RELAY_PID="$(cat "$W/relay.pid")"
+PIDS+=("$RELAY_PID")
+kill -STOP "$RELAY_PID"
+# パイプが埋まって、送信が詰まるまで待つ
+sleep 5
+out="$(MICMUX_SOCKET="$W/eighth.sock" timeout 10 "$BIN" disarm 2>&1 || true)"
+grep -q 'armed=false.*recording=false' <<<"$out" || fail "disarm did not work while sending was stuck: $out"
+wait_for 3 grep -q 'stopped recording.*dropped' "$W/client8.log" || fail "the capture did not stop, or nothing was dropped"
+kill -CONT "$RELAY_PID"
+kill "$REC8" 2>/dev/null || true
+wait "$REC8" 2>/dev/null || true
+kill "$CLIENT8"
+wait "$CLIENT8" 2>/dev/null || true
+gone8() { ! sink_exists e2e8; }
+wait_for 5 gone8 || fail "eighth virtual mic was left behind"
+ok "disarm while sending is stuck"
 
 echo "== info: time from recording request to first audio"
 # 2 つ目の値は遅れではない。disarmed で断った録音要求（上の検査では 2 秒間）が続いているうちに arm し直すと、
