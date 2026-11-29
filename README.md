@@ -66,6 +66,21 @@ sound server to run is your choice; a desktop Linux system usually has all of th
 
 PulseAudio and PipeWire differ in delay, footprint and open vulnerabilities; see Known limitations.
 
+For example, on a Debian 13 host with no audio stack, either of these installs everything in the table
+(pick one; `pipewire-alsa` and `pulseaudio` cannot be installed together on Debian):
+
+```sh
+# PulseAudio
+sudo apt-get install --no-install-recommends pulseaudio pulseaudio-utils libasound2-plugins
+# PipeWire
+sudo apt-get install --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils pipewire-alsa
+```
+
+The sound server runs as a systemd user service. Debian's packages enable it, so it starts at your next login;
+other distributions may need `systemctl --user enable --now` on the sound server's units. The PipeWire line above is
+the combination used in CI and in containers. The author's remote host runs PipeWire with `libasound2-plugins`
+instead of `pipewire-alsa`, because it was switched over from PulseAudio.
+
 Build micmux and put it on PATH. Building on the remote host does not need any audio development headers.
 `micmux doctor` checks the requirements above and changes nothing.
 

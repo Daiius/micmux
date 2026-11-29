@@ -64,6 +64,21 @@ micmux は、自分自身のほかには何も入れない。接続先に、次�
 
 PulseAudio と PipeWire は、遅れ・常駐するプロセス・未修正の脆弱性が違う（既知の制限を参照）。
 
+たとえば、音声基盤が何も無い Debian 13 の接続先では、次のどちらかで、表のものがすべて入る
+（片方を選ぶ。Debian では、`pipewire-alsa` と `pulseaudio` を同時には入れられない）。
+
+```sh
+# PulseAudio
+sudo apt-get install --no-install-recommends pulseaudio pulseaudio-utils libasound2-plugins
+# PipeWire
+sudo apt-get install --no-install-recommends pipewire pipewire-pulse wireplumber pulseaudio-utils pipewire-alsa
+```
+
+音声サーバーは、systemd のユーザーサービスとして動く。Debian のパッケージはこれを有効にするので、次のログインで
+起動する。ほかのディストリビューションでは、音声サーバーのユニットに `systemctl --user enable --now` が要る
+ことがある。上の PipeWire の組み合わせは、CI とコンテナで確かめたものである。作者の接続先は、PulseAudio から
+切り替えた経緯で、`pipewire-alsa` の代わりに `libasound2-plugins` を使って PipeWire を動かしている。
+
 micmux をビルドして PATH に置く。接続先のビルドに音声関係の開発ヘッダは要らない。
 `micmux doctor` は、上の前提を点検する。何も変更しない。
 
