@@ -103,7 +103,6 @@
 | [#3](https://github.com/Daiius/micmux/issues/3) | 接続先で排他用のファイルが `/tmp` に置かれる場合、別の利用者に排他を無効にされる | セキュリティ L6 |
 | [#4](https://github.com/Daiius/micmux/issues/4) | `--ssh-arg` の効き方が、接続本体と `--mux` の下調べとで食い違う | 簡素化 |
 | [#5](https://github.com/Daiius/micmux/issues/5) | 表示の細かい不整合 | 簡素化 |
-| [#6](https://github.com/Daiius/micmux/issues/6) | 音声が実時間より速く届くと、bridge が録音の終了を検出できなくなる（要調査） | 簡素化の動作確認 |
 | [#7](https://github.com/Daiius/micmux/issues/7) | 書式（rustfmt）を統一するかどうか。Rust の最低版と依存関係の照合は対応済み | 簡素化・セキュリティ |
 | [#12](https://github.com/Daiius/micmux/issues/12) | 接続元の入力デバイスとチャンネルを選べない（多チャンネルの入力で音量が下がる） | 干渉の洗い出し |
 | [#13](https://github.com/Daiius/micmux/issues/13) | 接続中に接続先の既定の録音デバイスが切り替わると、仮想マイクから外れたままになる | 干渉の洗い出し |
