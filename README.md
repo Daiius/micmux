@@ -326,9 +326,9 @@ You can check these numbers in the log from a background run and in the `rtt` of
   separate recording device when `--set-default` is given ([#18](https://github.com/Daiius/micmux/issues/18)). If you
   make `micmux.monitor` the default recording device yourself instead of using `--set-default`, recording does not
   reach the virtual mic on 1.6.x.
-- While sending is stalled, stopping the capture thread waits for the send to finish. If the remote host stops
-  receiving, `micmux disarm` and `q` have no effect in the meantime (they answer `timeout`), and the microphone stays
-  open. Audio after the stop is never sent. To get out, press Ctrl+C or kill the micmux process.
+- micmux does not notice by itself that the remote host has stopped receiving. If that happens during a recording,
+  the microphone stays open until you disarm, the recording limit is reached, or the connection drops. `micmux disarm`
+  and `q` work in the meantime, and audio that cannot be sent is dropped (about 1.3 seconds are kept).
 - The continuous recording limit caps the length of a single recording. While armed, the remote host can start
   recordings shorter than the limit any number of times by ending and restarting them. Stay disarmed while you do not
   want to be recorded.

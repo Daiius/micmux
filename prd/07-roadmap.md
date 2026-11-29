@@ -98,7 +98,7 @@
 
 | issue | 内容 | 出どころ |
 |---|---|---|
-| [#1](https://github.com/Daiius/micmux/issues/1) | 接続先が受信を止めると、disarm も終了も効かず、マイクが開いたままになる | セキュリティ L1 |
+| [#1](https://github.com/Daiius/micmux/issues/1) | 接続先が受信を止めたことを、接続元が検出しない（disarm と終了が効かない点は対応済み） | セキュリティ L1 |
 | [#2](https://github.com/Daiius/micmux/issues/2) | Linux の接続元で操作用ソケットが `/tmp` に置かれる場合、別の利用者に横取りされる | セキュリティ L3 |
 | [#3](https://github.com/Daiius/micmux/issues/3) | 接続先で排他用のファイルが `/tmp` に置かれる場合、別の利用者に排他を無効にされる | セキュリティ L6 |
 | [#4](https://github.com/Daiius/micmux/issues/4) | `--ssh-arg` の効き方が、接続本体と `--mux` の下調べとで食い違う | 簡素化 |
