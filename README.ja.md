@@ -64,8 +64,9 @@ micmux は、自分自身のほかには何も入れない。接続先に、次�
 
 PulseAudio と PipeWire は、遅れ・常駐するプロセス・未修正の脆弱性が違う（既知の制限を参照）。
 
-たとえば、音声基盤が何も無い Debian 13 の接続先では、次のどちらかで、表のものがすべて入る
-（片方を選ぶ。Debian では、`pipewire-alsa` と `pulseaudio` を同時には入れられない）。
+たとえば、音声基盤が何も無い Debian 13 の接続先では、次のどちらかで、表の最後の行を除いたものが入る
+（片方を選ぶ。Debian では、`pipewire-alsa` と `pulseaudio` を同時には入れられない）。サウンドカードの無い VM では、
+選んだ行に `alsa-utils` を足す。
 
 ```sh
 # PulseAudio

@@ -67,7 +67,8 @@ sound server to run is your choice; a desktop Linux system usually has all of th
 PulseAudio and PipeWire differ in delay, footprint and open vulnerabilities; see Known limitations.
 
 For example, on a Debian 13 host with no audio stack, either of these installs everything in the table
-(pick one; `pipewire-alsa` and `pulseaudio` cannot be installed together on Debian):
+except the last row (pick one; `pipewire-alsa` and `pulseaudio` cannot be installed together on Debian). On a VM
+without a sound card, add `alsa-utils` to the line you pick:
 
 ```sh
 # PulseAudio
