@@ -432,9 +432,91 @@ impl VirtualMic {
 }
 
 /// 1 録音セッション分の、仮想マイクへの流し込み。
+/// 止まらない書き込み。書けないぶんは捨てて、数える。
+///
+/// 仮想マイクへ流す `pacat` は、実時間の速さでしか読まない。音声がそれより速く届くと（通信が詰まって
+/// から回復した、接続元が速く送ってくる）、書き込みが止まり、同じスレッドで見ている録音の終了にも
+/// 気づけなくなる。溜まったぶんは、その録音が終わるまで遅れとして残る。待たずに捨てれば、遅れは
+/// パイプの大きさで頭打ちになる。
+struct Feeder {
+    /// 1 フレームのバイト数。途中で切ると、以降のサンプルがずれて雑音になる
+    frame: usize,
+    /// 途中まで書いたフレームの残り。次の書き込みの前に書く
+    tail: Vec<u8>,
+    dropped: u64,
+}
+
+impl Feeder {
+    fn new(channels: u8) -> Feeder {
+        Feeder { frame: 2 * channels.max(1) as usize, tail: Vec::new(), dropped: 0 }
+    }
+
+    /// `out` はノンブロッキングであること。`WouldBlock` は失敗として扱わない。
+    fn write(&mut self, out: &mut impl Write, pcm: &[u8]) -> io::Result<()> {
+        while !self.tail.is_empty() {
+            match out.write(&self.tail) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => drop(self.tail.drain(..n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.dropped += pcm.len() as u64;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut done = 0;
+        while done < pcm.len() {
+            match out.write(&pcm[done..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // フレームの途中で止まっていたら、そのフレームの残りだけは次に書く
+                    let end = (done.div_ceil(self.frame) * self.frame).min(pcm.len());
+                    self.tail.extend_from_slice(&pcm[done..end]);
+                    self.dropped += (pcm.len() - end) as u64;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// パイプに溜めておく音声の長さ。これを超えて届いたぶんは捨てる。
+///
+/// 短いほど、通信が詰まったあとに残る遅れが小さい。ただし、PulseAudio の null sink は、録り始めてから
+/// 最大で約 2 秒、音を受け取らない（prd/04-audio.md §6.1）。そのあいだに届く冒頭の音を捨てないよう、
+/// それより長くする。
+const BACKLOG_SECS: usize = 3;
+/// 権限なしで広げられるパイプの大きさの、既定の上限（/proc/sys/fs/pipe-max-size）。
+const PIPE_MAX: usize = 1 << 20;
+
+/// `pacat` へのパイプを、待たない書き込みにし、溜められる量を `BACKLOG_SECS` ぶんにする。
+fn make_nonblocking(stdin: &ChildStdin, bytes_per_sec: usize) {
+    use std::os::fd::AsRawFd;
+    let fd = stdin.as_raw_fd();
+    // 失敗しても、これまでの動作（待つ書き込み）に戻るだけなので、続ける
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            log!("micmux bridge: cannot make the pipe to pacat non-blocking: {}", io::Error::last_os_error());
+        }
+        // 既定のパイプは 64 KB で、16 kHz モノラルなら 2 秒ぶん、48 kHz ステレオなら 0.3 秒ぶんになる。
+        // 形式によらず、同じ長さにそろえる（カーネルが、ページの倍数に切り上げる）
+        #[cfg(target_os = "linux")]
+        libc::fcntl(fd, libc::F_SETPIPE_SZ, (bytes_per_sec * BACKLOG_SECS).min(PIPE_MAX) as libc::c_int);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = bytes_per_sec;
+}
+
 struct Playback {
     child: Child,
     stdin: Option<ChildStdin>,
+    feeder: Feeder,
     bytes: u64,
     /// このセッションのために張ったリンク（`VirtualMic::session_link`）。drop で外す。
     link: Option<(String, String)>,
@@ -468,15 +550,23 @@ impl Playback {
             .stderr(Stdio::inherit())
             .spawn()?;
         let stdin = child.stdin.take();
-        Ok(Playback { child, stdin, bytes: 0, link })
+        if let Some(s) = &stdin {
+            make_nonblocking(s, rate as usize * channels as usize * 2);
+        }
+        Ok(Playback { child, stdin, feeder: Feeder::new(channels), bytes: 0, link })
     }
 
     fn write(&mut self, pcm: &[u8]) -> io::Result<()> {
         self.bytes += pcm.len() as u64;
-        match self.stdin.as_mut() {
-            Some(s) => s.write_all(pcm),
+        let before = self.feeder.dropped;
+        let result = match self.stdin.as_mut() {
+            Some(s) => self.feeder.write(s, pcm),
             None => Ok(()),
+        };
+        if before == 0 && self.feeder.dropped > 0 {
+            log!("micmux bridge: audio is arriving faster than real time; dropping what the virtual mic cannot take");
         }
+        result
     }
 }
 
@@ -703,9 +793,10 @@ fn serve(opts: &Options, mic: &mut VirtualMic, rx: &Receiver<Event>) -> Result<(
             if now >= t {
                 stop_at = None;
                 if let Some((session, started)) = active.take() {
-                    let bytes = playback.take().map_or(0, |p| p.bytes);
+                    let (bytes, dropped) = playback.take().map_or((0, 0), |p| (p.bytes, p.feeder.dropped));
+                    let dropped = if dropped > 0 { format!(", dropped {dropped}") } else { String::new() };
                     log!(
-                        "micmux bridge: recording ended → STOP (session {session}, {:.1}s, received {bytes} bytes)",
+                        "micmux bridge: recording ended → STOP (session {session}, {:.1}s, received {bytes} bytes{dropped})",
                         started.elapsed().as_secs_f32()
                     );
                     send(&Msg::Stop { session }).map_err(io_err)?;
@@ -805,7 +896,67 @@ fn serve(opts: &Options, mic: &mut VirtualMic, rx: &Receiver<Event>) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{count_active, is_pipewire};
+    use super::{count_active, is_pipewire, Feeder};
+    use std::io::{self, Write};
+
+    /// 決まった量までしか受け取らない書き込み先。それを超えると `WouldBlock` を返す。
+    struct Limited {
+        got: Vec<u8>,
+        room: usize,
+    }
+
+    impl Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.room);
+            self.got.extend_from_slice(&buf[..n]);
+            self.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn 書けないぶんは捨てて数える() {
+        let mut out = Limited { got: Vec::new(), room: 8 };
+        let mut f = Feeder::new(1);
+        f.write(&mut out, &[1, 1, 2, 2, 3, 3]).unwrap();
+        // 2 バイトだけ入る。残りの 4 バイトは捨てる
+        f.write(&mut out, &[4, 4, 5, 5, 6, 6]).unwrap();
+        assert_eq!(out.got, [1, 1, 2, 2, 3, 3, 4, 4]);
+        assert_eq!(f.dropped, 4);
+        // まったく入らないあいだは、すべて捨てる
+        f.write(&mut out, &[7, 7]).unwrap();
+        assert_eq!(f.dropped, 6);
+        // 空いたら、また書ける
+        out.room = 4;
+        f.write(&mut out, &[8, 8]).unwrap();
+        assert_eq!(out.got, [1, 1, 2, 2, 3, 3, 4, 4, 8, 8]);
+        assert_eq!(f.dropped, 6);
+    }
+
+    #[test]
+    fn フレームの途中では切らない() {
+        // ステレオは 1 フレーム 4 バイト。6 バイト入ったところで止まる
+        let mut out = Limited { got: Vec::new(), room: 6 };
+        let mut f = Feeder::new(2);
+        f.write(&mut out, &[1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]).unwrap();
+        assert_eq!(out.got, [1, 1, 1, 1, 2, 2]);
+        // 2 つ目のフレームの残りは取っておき、3 つ目は捨てる
+        assert_eq!(f.dropped, 4);
+        // 空かないあいだに届いたものは、捨てる。取っておいた残りは保つ
+        f.write(&mut out, &[4, 4, 4, 4]).unwrap();
+        assert_eq!(f.dropped, 8);
+        // 空いたら、残りを先に書いてから続ける。フレームの境目がずれない
+        out.room = 100;
+        f.write(&mut out, &[5, 5, 5, 5]).unwrap();
+        assert_eq!(out.got, [1, 1, 1, 1, 2, 2, 2, 2, 5, 5, 5, 5]);
+        assert_eq!(f.dropped, 8);
+    }
 
     const LISTING: &str = "\
 Source Output #3

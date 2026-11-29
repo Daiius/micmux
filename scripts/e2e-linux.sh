@@ -60,6 +60,7 @@ cleanup() {
     echo "---- client4.log"; cat "$W/client4.log" 2>/dev/null || true
     echo "---- client5.log"; cat "$W/client5.log" 2>/dev/null || true
     echo "---- client6.log"; cat "$W/client6.log" 2>/dev/null || true
+    echo "---- client7.log"; cat "$W/client7.log" 2>/dev/null || true
     echo "---- pulse.log";  tail -n 20 "$W/pulse.log" 2>/dev/null || true
     echo "---- pipewire.log"; tail -n 20 "$W/pipewire.log" "$W/wireplumber.log" 2>/dev/null || true
   fi
@@ -447,6 +448,24 @@ SH
   wait_for 5 gone6 || fail "sixth virtual mic was left behind"
   ok "fallback when links cannot be made"
 fi
+
+echo "== the end of a recording is noticed even when audio arrives faster than real time"
+# 通信が詰まってから回復すると、溜まった音声がまとめて届く。その代わりに、実時間より速い音源を使う。
+# bridge が仮想マイクへの書き込みで止まると、録音の終了に気づくのが、溜まったぶんだけ遅れる (#6)
+MICMUX_SOCKET="$W/seventh.sock" "$BIN" connect --armed --transport "$BIN bridge --sink-name e2e7" \
+  --capture-cmd "cat /dev/zero" </dev/null >"$W/client7.log" 2>&1 &
+CLIENT7=$!
+PIDS+=("$CLIENT7")
+wait_for 15 grep -q 'connected to' "$W/client7.log" || fail "seventh client did not connect"
+timeout 2 parec --device="$(vmic_of "$W/client7.log")" --raw --rate=16000 --channels=1 --format=s16le >/dev/null || true
+# STOP は、録音が終わってから 300 ms 待って出る。直す前は、5 秒以上かかった
+wait_for 2 grep -q 'recording ended → STOP' "$W/client7.log" || fail "STOP did not come within 2 s after the recording ended"
+grep -q 'recording ended → STOP.*dropped' "$W/client7.log" || fail "the excess audio was not dropped"
+kill "$CLIENT7"
+wait "$CLIENT7" 2>/dev/null || true
+gone7() { ! sink_exists e2e7; }
+wait_for 5 gone7 || fail "seventh virtual mic was left behind"
+ok "end of recording with audio arriving too fast"
 
 echo "== info: time from recording request to first audio"
 # 2 つ目の値は遅れではない。disarmed で断った録音要求（上の検査では 2 秒間）が続いているうちに arm し直すと、

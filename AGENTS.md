@@ -92,7 +92,7 @@ cargo build --release
 ```
 
 代役のマイク（音を流し込んだ null sink）から client が取得し、bridge を通って仮想マイクに届いた音を
-録って照合する。armed での転送、disarmed での拒否、接続先で鳴らした音が混ざらないこと（別の bridge が先に終わった場合と、既定の出力先を確かめられない場合を含む）、arm のし直し、client が突然終わったときの後片付け、`--set-default` を付けたときに既定の録音デバイスから録れることを見る。
+録って照合する。armed での転送、disarmed での拒否、接続先で鳴らした音が混ざらないこと（別の bridge が先に終わった場合と、既定の出力先を確かめられない場合を含む）、arm のし直し、client が突然終わったときの後片付け、`--set-default` を付けたときに既定の録音デバイスから録れること、音声が実時間より速く届いても録音の終了にすぐ気づくことを見る。
 最後の検査は、Claude Code と同じ形（デバイスを指定しない録音）である。`arecord` があれば、ALSA の既定デバイスからも録る。
 専用の音声サーバーを一時ディレクトリに立てるので、実運用のものには触れない。CI の `e2e` と
 `e2e-pipewire` のジョブも、同じスクリプトを回す。
@@ -115,8 +115,8 @@ micmux connect --transport "/path/to/micmux bridge --sink-name mmtest" --capture
 ```
 
 - `--transport` で、ssh の代わりに bridge を直接起動する。
-- `--capture-cmd` で、マイクの代わりのコマンドを指定する。`cat /dev/zero` は実時間より速く流れるので、
-  速さが意味を持つ試験には使わない（[#6](https://github.com/Daiius/micmux/issues/6)）。
+- `--capture-cmd` で、マイクの代わりのコマンドを指定する。`cat /dev/zero` は実時間より速く流れる。bridge は、
+  仮想マイクが受け取れないぶんを捨てる（[#6](https://github.com/Daiius/micmux/issues/6)）。音の中身や遅れを見る試験には使わない。
 - ssh の役は、`sleep 300 & P=$!` と `--watch-pid $P` で代用できる。
 - SSH そのもの（多重化・`LocalCommand`・`Match exec`）を試すには、`localhost` の高いポートで検証用の
   sshd を立てる。鍵と設定は作業用のディレクトリに置き、利用者の `~/.ssh` には触れない。
