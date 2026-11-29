@@ -493,8 +493,10 @@ impl Feeder {
 /// 短いほど、通信が詰まったあとに残る遅れが小さい。ただし、PulseAudio の null sink は、録り始めてから
 /// 最大で約 2 秒、音を受け取らない（prd/04-audio.md §6.1）。そのあいだに届く冒頭の音を捨てないよう、
 /// それより長くする。
+#[cfg(target_os = "linux")]
 const BACKLOG_SECS: usize = 3;
 /// 権限なしで広げられるパイプの大きさの、既定の上限（/proc/sys/fs/pipe-max-size）。
+#[cfg(target_os = "linux")]
 const PIPE_MAX: usize = 1 << 20;
 
 /// `pacat` へのパイプを、待たない書き込みにし、溜められる量を `BACKLOG_SECS` ぶん以上にする。
