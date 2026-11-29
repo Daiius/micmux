@@ -485,7 +485,10 @@ impl Feeder {
     }
 }
 
-/// パイプに溜めておく音声の長さ。これを超えて届いたぶんは捨てる。
+/// パイプに溜めておく音声の長さの下限。パイプに入りきらないぶんは捨てる。
+///
+/// カーネルは、パイプの大きさを 2 のべき乗のページ数に切り上げる。実際に溜まるのは、この長さ以上、
+/// 2 倍未満になる（16 kHz モノラルで約 4.1 秒、48 kHz ステレオで約 5.5 秒）。
 ///
 /// 短いほど、通信が詰まったあとに残る遅れが小さい。ただし、PulseAudio の null sink は、録り始めてから
 /// 最大で約 2 秒、音を受け取らない（prd/04-audio.md §6.1）。そのあいだに届く冒頭の音を捨てないよう、
@@ -494,7 +497,7 @@ const BACKLOG_SECS: usize = 3;
 /// 権限なしで広げられるパイプの大きさの、既定の上限（/proc/sys/fs/pipe-max-size）。
 const PIPE_MAX: usize = 1 << 20;
 
-/// `pacat` へのパイプを、待たない書き込みにし、溜められる量を `BACKLOG_SECS` ぶんにする。
+/// `pacat` へのパイプを、待たない書き込みにし、溜められる量を `BACKLOG_SECS` ぶん以上にする。
 fn make_nonblocking(stdin: &ChildStdin, bytes_per_sec: usize) {
     use std::os::fd::AsRawFd;
     let fd = stdin.as_raw_fd();
@@ -505,7 +508,7 @@ fn make_nonblocking(stdin: &ChildStdin, bytes_per_sec: usize) {
             log!("micmux bridge: cannot make the pipe to pacat non-blocking: {}", io::Error::last_os_error());
         }
         // 既定のパイプは 64 KB で、16 kHz モノラルなら 2 秒ぶん、48 kHz ステレオなら 0.3 秒ぶんになる。
-        // 形式によらず、同じ長さにそろえる（カーネルが、ページの倍数に切り上げる）
+        // 形式によらず、BACKLOG_SECS 以上、その 2 倍未満にする
         #[cfg(target_os = "linux")]
         libc::fcntl(fd, libc::F_SETPIPE_SZ, (bytes_per_sec * BACKLOG_SECS).min(PIPE_MAX) as libc::c_int);
     }
